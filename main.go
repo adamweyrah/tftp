@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -77,6 +78,18 @@ func NewErrorPacket(code TFTPErrorCode) *ErrorPacket {
 	}
 }
 
+func (ep *ErrorPacket) Marshal() []byte {
+	cap := 2 + 2 + len(ep.ErrMsg) + 1
+	data := make([]byte, 0, cap)
+
+	data = binary.BigEndian.AppendUint16(data, OpError)
+	data = binary.BigEndian.AppendUint16(data, uint16(ep.ErrorCode))
+	data = append(data, ep.ErrMsg...)
+	data = binary.BigEndian.AppendUint16(data, 0)
+
+	return data
+}
+
 type RequestPacket struct {
 	Opcode   uint16
 	Filename string
@@ -120,6 +133,7 @@ func (rp *RequestPacket) Unmarshal(data []byte) error {
 		return ErrNoFilenameTerm
 	}
 
+	// TODO: maybe check if filename has '/'?
 	if len(filenameBytes) == 0 || len(filenameBytes) > MaxFilenameLength {
 		return ErrInvalidFilename
 	}
@@ -167,14 +181,18 @@ type AckPacket struct {
 	BlockNum uint16
 }
 
-func (ep *ErrorPacket) Marshal() []byte {
-	cap := 2 + 2 + len(ep.ErrMsg) + 1
-	data := make([]byte, 0, cap)
+func NewAckPacket(blockNum uint16) *AckPacket {
+	return &AckPacket{
+		BlockNum: blockNum,
+	}
+}
 
-	data = binary.BigEndian.AppendUint16(data, OpError)
-	data = binary.BigEndian.AppendUint16(data, uint16(ep.ErrorCode))
-	data = append(data, ep.ErrMsg...)
-	data = binary.BigEndian.AppendUint16(data, 0)
+func (ap *AckPacket) Marshal() []byte {
+	cap := 2 + 2
+
+	data := make([]byte, 0, cap)
+	data = binary.BigEndian.AppendUint16(data, OpAck)
+	data = binary.BigEndian.AppendUint16(data, ap.BlockNum)
 
 	return data
 }
@@ -249,7 +267,6 @@ func handleReadRequest(addr *net.UDPAddr, filename string) {
 			return
 		}
 	}
-
 }
 
 func handleWriteRequest(addr *net.UDPAddr, filename string) {
@@ -262,60 +279,82 @@ func handleWriteRequest(addr *net.UDPAddr, filename string) {
 	}
 	defer conn.Close()
 
-	file, err := os.OpenFile(filename, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0644)
+	ext := filepath.Ext(filename)
+	base := filename[:len(filename)-len(ext)]
+	pattern := base + ".*" + ext
+
+	tempFile, err := os.CreateTemp("./", pattern)
 	if err != nil {
-		code, hasError := canWrite(filename)
-		if hasError {
-			sendError(code, conn, addr)
-			return
-		}
+		// TODO: ugggh panic i guess
+		panic(err)
 	}
+	defer os.Remove(tempFile.Name())
+	defer tempFile.Close()
 
 	var blockNum uint16
 
 	for {
-		buf := make([]byte, 512)
-		n, err := file.Stat()
-		// i want to write to a temp file and only once done rename to filename
+		ackPacket := NewAckPacket(blockNum)
+		conn.WriteToUDP(ackPacket.Marshal(), addr)
 
-		dp := NewDataPacket(currentBlockNum)
+		dataBuf := make([]byte, 516)
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		n, remoteAddr, err := conn.ReadFromUDP(dataBuf)
 
-		// this is an OpWRQ
-		// get file handle based on filename. if it exists overwirte
-		tempPath := rp.Filename + ".tmp"
-		f, err := os.CreateTemp()
+		if err != nil {
+			// TODO: ...
+			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				continue
+			}
+			return
+		}
+
+		if remoteAddr.String() != addr.String() {
+			sendError(ErrUnknownTID, conn, remoteAddr)
+			continue
+		}
+
+		opCode := binary.BigEndian.Uint16(dataBuf[:2])
+		recvBlock := binary.BigEndian.Uint16(dataBuf[2:4])
+
+		if opCode == OpData {
+
+			if recvBlock == blockNum+1 {
+				data := dataBuf[:n]
+
+				_, err = tempFile.Write(data[4:])
+				if err != nil {
+					// TODO: something went wrong with writing to file
+					panic(err)
+				}
+
+				blockNum++
+
+				if len(data) < 512 {
+					ackPacket := NewAckPacket(blockNum)
+					conn.WriteToUDP(ackPacket.Marshal(), addr)
+
+					tempFile.Close()
+					err := os.Rename(tempFile.Name(), filename)
+					if err != nil {
+						// TODO: handle this
+						panic(err)
+					}
+
+					log.Printf("file %s uploaded successfully...", filename)
+					return
+				}
+			} else {
+				ackPacket := NewAckPacket(recvBlock)
+				conn.WriteToUDP(ackPacket.Marshal(), addr)
+			}
+
+		} else {
+			sendError(ErrIllegalOp, conn, addr)
+			return
+		}
+
 	}
-
-	// if user doesn't have correct permissions to write to disk we will error with ErrAccessViolation
-	// handle the error by:
-	// create error packet
-	// set appropriate code
-	// attatch err message
-	// send it
-	// log it
-	// continue with loop
-
-	// temp file strategy ... Open new temp file dp.Filename.ext.tmp
-
-	// <- ACK Block #00 we are now ready to receive data
-
-	// -> Receive Block #01 of data (512 bytes) and we write it to dp.Filename.ext.tmp
-
-	// <- ACK Block #01
-
-	// -> Receive Block #02 of data (512 bytes) and we write it to dp.Filename.ext.tmp
-
-	// <- ACK Block #02
-
-	// -> Receive Block #03 of data (100 bytes) and we write it to dp.Filename.ext.tmp
-	// since this block of data was < 512 bytes, it signals the end of the WRQ
-	// Close dp.Filename.ext.tmp and rename it to dp.Filename.ext (this has been a stand in for whatever the filename is actually called)
-
-	// <- ACK Block #03
-
-	// keep socket open for a few seconds the timeout phase after final ACK
-	// If we receive Block #03 again we resend ACK Block #03
-	// repeat until done
 }
 
 func main() {
@@ -339,7 +378,6 @@ func main() {
 
 		n, remoteAddr, err := conn.ReadFromUDP(buf)
 		if err != nil {
-			log.Printf("error reading from %s: %v\n", remoteAddr, err)
 			continue
 		}
 
@@ -348,7 +386,6 @@ func main() {
 		requestPacket := &RequestPacket{}
 		err = requestPacket.Unmarshal(buf[:n])
 		if err != nil {
-			log.Printf("invalid request from %s: %v: %s", remoteAddr, err, err.Error())
 			var code TFTPErrorCode = ErrNotDefined
 
 			if errors.Is(err, ErrInvalidOpCode) {
